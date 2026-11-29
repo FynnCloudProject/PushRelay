@@ -29,6 +29,7 @@ public func configure(
     config: RelayConfig? = nil,
     productionAPNS: (any APNSClientProtocol)? = nil,
     sandboxAPNS: (any APNSClientProtocol)? = nil,
+    fcmTransport: (any FCMTransport)? = nil,
     now: @escaping @Sendable () -> Date = Date.init
 ) async throws {
     app.routes.defaultMaxBodySize = "768kb"
@@ -87,13 +88,27 @@ public func configure(
         app.logger.warning("APNs is not configured (set APNS_TEAM_ID, APNS_KEY_ID, and APNS_PRIVATE_KEY*).")
     }
 
+    let fcmService: FCMService?
+    if let fcmConfig = resolvedConfig.fcm {
+        let resolvedFCMTransport = fcmTransport ?? HTTPClientFCMTransport(client: app.http.client.shared)
+        fcmService = FCMService(config: fcmConfig, transport: resolvedFCMTransport, now: now)
+    } else {
+        fcmService = nil
+    }
+
     let metrics = MetricsStore(
         allowedTopics: resolvedConfig.apns?.allowedTopics ?? [],
         allowedVoIPTopics: resolvedConfig.apns?.allowedVoIPTopics ?? [],
         allowedFileProviderTopics: resolvedConfig.apns?.allowedFileProviderTopics ?? [],
+        allowedFCMTargets: resolvedConfig.fcm?.allowedTargets ?? [],
         now: now
     )
-    app.pushDispatcher = PushDispatcher(config: resolvedConfig, apnsService: apnsService, metrics: metrics)
+    app.pushDispatcher = PushDispatcher(
+        config: resolvedConfig,
+        apnsService: apnsService,
+        fcmService: fcmService,
+        metrics: metrics
+    )
 
     var adminController: AdminController?
     if let adminConfig = resolvedConfig.admin {

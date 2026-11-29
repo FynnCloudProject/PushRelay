@@ -7,22 +7,26 @@ public final class PushDispatcher: Sendable {
     public let config: RelayConfig
     public let metrics: MetricsStore
     private let apnsService: APNSService?
+    private let fcmService: FCMService?
     private let ipLimiter: SlidingWindowRateLimiter
     private let tokenLimiter: SlidingWindowRateLimiter
 
     public init(
         config: RelayConfig,
         apnsService: APNSService?,
+        fcmService: FCMService? = nil,
         metrics: MetricsStore? = nil,
         ipLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(),
         tokenLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter()
     ) {
         self.config = config
         self.apnsService = apnsService
+        self.fcmService = fcmService
         self.metrics = metrics ?? MetricsStore(
             allowedTopics: config.apns?.allowedTopics ?? [],
             allowedVoIPTopics: config.apns?.allowedVoIPTopics ?? [],
-            allowedFileProviderTopics: config.apns?.allowedFileProviderTopics ?? []
+            allowedFileProviderTopics: config.apns?.allowedFileProviderTopics ?? [],
+            allowedFCMTargets: config.fcm?.allowedTargets ?? []
         )
         self.ipLimiter = ipLimiter
         self.tokenLimiter = tokenLimiter
@@ -33,7 +37,7 @@ public final class PushDispatcher: Sendable {
             apns: apnsService.map { !$0.config.allowedTopics.isEmpty } ?? false,
             apnsVoip: apnsService.map { !$0.config.allowedVoIPTopics.isEmpty } ?? false,
             apnsFileProvider: apnsService.map { !$0.config.allowedFileProviderTopics.isEmpty } ?? false,
-            fcm: false
+            fcm: fcmService.map { !$0.config.allowedTargets.isEmpty } ?? false
         )
     }
 
@@ -93,7 +97,17 @@ public final class PushDispatcher: Sendable {
                     + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0
             }
         case .fcm:
-            outcome = PushDeliveryOutcome(status: .notImplemented, response: PushResponse(delivered: false, reason: "fcm_not_configured"))
+            guard let fcmService else {
+                outcome = PushDeliveryOutcome(status: .notImplemented, response: PushResponse(delivered: false, reason: "fcm_not_configured"))
+                break
+            }
+            let started = ContinuousClock.now
+            outcome = await fcmService.send(request)
+            let elapsed = ContinuousClock.now - started
+            if outcome.response.delivered || outcome.status == .gone || outcome.status == .badGateway || outcome.status == .serviceUnavailable || outcome.status == .tooManyRequests {
+                apnsDurationMs = Double(elapsed.components.seconds) * 1_000.0
+                    + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0
+            }
         }
 
         await metrics.recordDispatch(

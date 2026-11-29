@@ -60,11 +60,15 @@ public actor MetricsStore {
         allowedTopics: Set<String> = [],
         allowedVoIPTopics: Set<String> = [],
         allowedFileProviderTopics: Set<String> = [],
+        allowedFCMTargets: Set<String> = [],
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.startedAt = now()
         self.now = now
-        self.knownTopics = allowedTopics.union(allowedVoIPTopics).union(allowedFileProviderTopics)
+        self.knownTopics = allowedTopics
+            .union(allowedVoIPTopics)
+            .union(allowedFileProviderTopics)
+            .union(allowedFCMTargets)
         for topic in self.knownTopics {
             self.byTopic[topic] = OutcomeAccumulator()
         }
@@ -123,7 +127,7 @@ public actor MetricsStore {
         }
         byTransport[transport.rawValue] = transportAcc
 
-        if transport == .apns || transport == .apnsVoip || transport == .apnsFileProvider {
+        if transport == .apns || transport == .apnsVoip || transport == .apnsFileProvider || transport == .fcm {
             let trimmedTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
             let bucketTopic = knownTopics.contains(trimmedTopic) ? trimmedTopic : "disallowed"
             var topicAcc = byTopic[bucketTopic] ?? OutcomeAccumulator()
@@ -198,7 +202,7 @@ public actor MetricsStore {
         let apnsConfigured = config.apns.map { !$0.allowedTopics.isEmpty } ?? false
         let apnsVoipConfigured = config.apns.map { !$0.allowedVoIPTopics.isEmpty } ?? false
         let apnsFileProviderConfigured = config.apns.map { !$0.allowedFileProviderTopics.isEmpty } ?? false
-        let fcmConfigured = false
+        let fcmConfigured = config.fcm.map { !$0.allowedTargets.isEmpty } ?? false
 
         let apnsAcc = byTransport["apns"] ?? OutcomeAccumulator()
         let voipAcc = byTransport["apns-voip"] ?? OutcomeAccumulator()

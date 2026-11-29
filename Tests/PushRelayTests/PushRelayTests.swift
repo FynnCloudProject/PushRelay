@@ -1,10 +1,50 @@
 import APNSCore
 import Crypto
+import _CryptoExtras
 import Foundation
 import Testing
 import Vapor
 import VaporTesting
 @testable import PushRelay
+
+private actor MockFCMTransport: FCMTransport {
+    struct RecordedCall: Sendable {
+        let url: String
+        let headers: [(String, String)]
+        let body: Data
+    }
+
+    private(set) var calls: [RecordedCall] = []
+    private var responses: [FCMHTTPResponse]
+
+    init(responses: [FCMHTTPResponse]) {
+        self.responses = responses
+    }
+
+    func post(
+        url: String,
+        headers: [(String, String)],
+        body: Data,
+        timeoutSeconds: Int64
+    ) async throws -> FCMHTTPResponse {
+        calls.append(RecordedCall(url: url, headers: headers, body: body))
+        if responses.count > 1 {
+            return responses.removeFirst()
+        }
+        return responses.first ?? FCMHTTPResponse(status: .ok, body: Data(#"{"name":"projects/test/messages/1"}"#.utf8))
+    }
+}
+
+private func makeTestFCMConfig(allowedTargets: Set<String> = ["ch.fynncloud.talk"]) throws -> FCMConfig {
+    let key = try _RSA.Signing.PrivateKey(keySize: .bits2048)
+    return try FCMConfig(
+        projectID: "fynncloud-test",
+        clientEmail: "fcm-relay@fynncloud-test.iam.gserviceaccount.com",
+        privateKeyPEM: key.pemRepresentation,
+        privateKeyID: "key-1",
+        allowedTargets: allowedTargets
+    )
+}
 
 private actor MockAPNSClient: APNSClientProtocol {
     struct RecordedRequest: Sendable {
@@ -58,12 +98,13 @@ private func withConfiguredApp(
     config: RelayConfig,
     production: MockAPNSClient = MockAPNSClient(),
     sandbox: MockAPNSClient = MockAPNSClient(),
+    fcmTransport: (any FCMTransport)? = nil,
     now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_763_856_000) },
     _ body: (Application, MockAPNSClient, MockAPNSClient) async throws -> Void
 ) async throws {
     let app = try await Application.make(.testing)
     do {
-        try await configure(app, config: config, productionAPNS: production, sandboxAPNS: sandbox, now: now)
+        try await configure(app, config: config, productionAPNS: production, sandboxAPNS: sandbox, fcmTransport: fcmTransport, now: now)
         try await body(app, production, sandbox)
     } catch {
         try? await app.asyncShutdown()
@@ -770,6 +811,99 @@ struct PushRelayTests {
                 #expect(res.headers.first(name: .location) == "/admin/login")
                 #expect(res.headers.first(name: "Clear-Site-Data") == #""cookies", "storage", "cache""#)
             }
+        }
+    }
+
+    @Test("FCM HTTP v1 sends encrypted data-only payload, caches OAuth2 token, enforces allowlist, and maps UNREGISTERED to 410")
+    func fcmDispatchEndToEnd() async throws {
+        let fcmConfig = try makeTestFCMConfig(allowedTargets: ["ch.fynncloud.talk"])
+        let mockFCM = MockFCMTransport(responses: [
+            FCMHTTPResponse(status: .ok, body: Data(#"{"access_token":"ya29.test-token","expires_in":3600,"token_type":"Bearer"}"#.utf8)),
+            FCMHTTPResponse(status: .ok, body: Data(#"{"name":"projects/fynncloud-test/messages/msg-1"}"#.utf8)),
+            FCMHTTPResponse(status: .notFound, body: Data(#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}"#.utf8)),
+        ])
+        let config = RelayConfig(apns: nil, fcm: fcmConfig)
+        let validCT = Data("encrypted-fcm-payload".utf8).base64EncodedString()
+        let fcmToken = "fcm_token_abcdefghijklmnopqrstuvwxyz_0123456789"
+
+        try await withConfiguredApp(config: config, fcmTransport: mockFCM) { app, _, _ in
+            try await app.testing().test(.GET, "health") { res async throws in
+                #expect(res.status == .ok)
+                let body = try res.content.decode(HealthResponse.self)
+                #expect(body.transports == RelayTransportsStatus(apns: false, apnsVoip: false, apnsFileProvider: false, fcm: true))
+            }
+
+            // 1. Disallowed target rejected with 403
+            try await app.testing().test(.POST, "v1/push", beforeRequest: { req in
+                try req.content.encode(PushRequest(
+                    transport: .fcm, target: "com.other.app", token: fcmToken, keyId: "k1", ciphertext: validCT
+                ))
+            }) { res async throws in
+                #expect(res.status == .forbidden)
+                #expect(try res.content.decode(PushResponse.self).reason == "target_not_allowed")
+            }
+
+            // 2. High-urgency call push succeeds with data-only {k, c}, HIGH priority, ttl, restricted_package_name
+            try await app.testing().test(.POST, "v1/push", beforeRequest: { req in
+                try req.content.encode(PushRequest(
+                    transport: .fcm,
+                    environment: .production,
+                    target: "ch.fynncloud.talk",
+                    token: fcmToken,
+                    kind: .alert,
+                    urgency: .call,
+                    ttlSeconds: 45,
+                    collapseId: "call-room-1",
+                    keyId: "key-abc",
+                    ciphertext: validCT
+                ))
+            }) { res async throws in
+                #expect(res.status == .ok)
+                let body = try res.content.decode(PushResponse.self)
+                #expect(body.delivered == true)
+                #expect(body.unregistered == false)
+                #expect(body.apnsId == "projects/fynncloud-test/messages/msg-1")
+            }
+
+            // 3. Second push reuses cached OAuth2 token and maps UNREGISTERED -> 410 unregistered=true
+            try await app.testing().test(.POST, "v1/push", beforeRequest: { req in
+                try req.content.encode(PushRequest(
+                    transport: .fcm,
+                    target: "ch.fynncloud.talk",
+                    token: fcmToken,
+                    kind: .background,
+                    urgency: .high,
+                    ttlSeconds: 30,
+                    keyId: "key-abc",
+                    ciphertext: validCT
+                ))
+            }) { res async throws in
+                #expect(res.status == .gone)
+                let body = try res.content.decode(PushResponse.self)
+                #expect(body.delivered == false)
+                #expect(body.unregistered == true)
+                #expect(body.reason == "UNREGISTERED")
+            }
+
+            let calls = await mockFCM.calls
+            #expect(calls.count == 3) // 1 OAuth2 token exchange + 2 FCM messages:send (token cached!)
+            #expect(calls[0].url == FCMConfig.defaultTokenURI)
+            #expect(calls[1].url == "https://fcm.googleapis.com/v1/projects/fynncloud-test/messages:send")
+            #expect(calls[1].headers.contains { $0.0 == "Authorization" && $0.1 == "Bearer ya29.test-token" })
+
+            let json = try JSONSerialization.jsonObject(with: calls[1].body) as? [String: Any]
+            let msg = json?["message"] as? [String: Any]
+            let data = msg?["data"] as? [String: String]
+            let android = msg?["android"] as? [String: Any]
+            #expect(msg?["token"] as? String == fcmToken)
+            #expect(msg?["notification"] == nil) // Must stay pure data-only (zero-knowledge HPKE)
+            #expect(data?["k"] == "key-abc")
+            #expect(data?["c"] == validCT)
+            #expect(android?["priority"] as? String == "HIGH")
+            #expect(android?["ttl"] as? String == "45s")
+            #expect(android?["collapse_key"] as? String == "call-room-1")
+            #expect(android?["restricted_package_name"] as? String == "ch.fynncloud.talk")
+            #expect(android?["direct_boot_ok"] as? Bool == true)
         }
     }
 

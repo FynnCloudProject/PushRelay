@@ -1,4 +1,5 @@
 import Crypto
+import _CryptoExtras
 import Foundation
 import Vapor
 
@@ -75,6 +76,95 @@ public struct APNSConfig: Sendable {
     }
 }
 
+public struct FCMConfig: Sendable {
+    public static let defaultTokenURI = "https://oauth2.googleapis.com/token"
+    public static let defaultEndpointBase = "https://fcm.googleapis.com/v1"
+
+    public let projectID: String
+    public let clientEmail: String
+    public let privateKeyPEM: String
+    public let privateKeyID: String?
+    public let tokenURI: String
+    public let endpointBase: String
+    public let allowedTargets: Set<String>
+
+    private struct ServiceAccountJSON: Decodable {
+        let project_id: String?
+        let client_email: String?
+        let private_key: String?
+        let private_key_id: String?
+        let token_uri: String?
+    }
+
+    public init(
+        projectID: String,
+        clientEmail: String,
+        privateKeyPEM: String,
+        privateKeyID: String? = nil,
+        tokenURI: String = FCMConfig.defaultTokenURI,
+        endpointBase: String = FCMConfig.defaultEndpointBase,
+        allowedTargets: Set<String>
+    ) throws {
+        let trimmedProject = projectID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEmail = clientEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedProject.isEmpty else {
+            throw RelayConfigError.invalidConfiguration("FCM service account 'project_id' must not be empty.")
+        }
+        guard !trimmedEmail.isEmpty else {
+            throw RelayConfigError.invalidConfiguration("FCM service account 'client_email' must not be empty.")
+        }
+        let normalizedPEM = APNSConfig.normalizePEM(privateKeyPEM)
+        do {
+            _ = try _RSA.Signing.PrivateKey(pemRepresentation: normalizedPEM)
+        } catch {
+            throw RelayConfigError.invalidConfiguration("FCM service account 'private_key' is not a valid RSA PEM key: \(error)")
+        }
+        let cleanTargets = Set(
+            allowedTargets
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        guard !cleanTargets.isEmpty else {
+            throw RelayConfigError.invalidConfiguration("Configure at least one Android package ID in FCM_ALLOWED_TARGETS.")
+        }
+
+        let trimmedTokenURI = tokenURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEndpointBase = endpointBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKeyID = privateKeyID?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        self.projectID = trimmedProject
+        self.clientEmail = trimmedEmail
+        self.privateKeyPEM = normalizedPEM
+        self.privateKeyID = (trimmedKeyID?.isEmpty == false) ? trimmedKeyID : nil
+        self.tokenURI = trimmedTokenURI.isEmpty ? Self.defaultTokenURI : trimmedTokenURI
+        self.endpointBase = trimmedEndpointBase.isEmpty ? Self.defaultEndpointBase : trimmedEndpointBase
+        self.allowedTargets = cleanTargets
+    }
+
+    public init(serviceAccountJSON: Data, allowedTargets: Set<String>, endpointBase: String = FCMConfig.defaultEndpointBase) throws {
+        let parsed: ServiceAccountJSON
+        do {
+            parsed = try JSONDecoder().decode(ServiceAccountJSON.self, from: serviceAccountJSON)
+        } catch {
+            throw RelayConfigError.invalidConfiguration("Invalid FCM service account JSON: \(error)")
+        }
+        try self.init(
+            projectID: parsed.project_id ?? "",
+            clientEmail: parsed.client_email ?? "",
+            privateKeyPEM: parsed.private_key ?? "",
+            privateKeyID: parsed.private_key_id,
+            tokenURI: parsed.token_uri ?? Self.defaultTokenURI,
+            endpointBase: endpointBase,
+            allowedTargets: allowedTargets
+        )
+    }
+
+    public var messagesSendURL: String {
+        let base = endpointBase.hasSuffix("/") ? String(endpointBase.dropLast()) : endpointBase
+        return "\(base)/projects/\(projectID)/messages:send"
+    }
+}
+
 public struct AdminConfig: Sendable {
     public static let minimumPasswordLength = 12
 
@@ -106,6 +196,7 @@ public struct RelayConfig: Sendable {
     public static let serviceVersion = "1.0.0"
 
     public let apns: APNSConfig?
+    public let fcm: FCMConfig?
     public let admin: AdminConfig?
     public let metricsBearerToken: String?
     public let sharedSecret: String?
@@ -116,6 +207,7 @@ public struct RelayConfig: Sendable {
 
     public init(
         apns: APNSConfig?,
+        fcm: FCMConfig? = nil,
         admin: AdminConfig? = nil,
         metricsBearerToken: String? = nil,
         sharedSecret: String? = nil,
@@ -125,6 +217,7 @@ public struct RelayConfig: Sendable {
         maxBatchSize: Int = 100
     ) {
         self.apns = apns
+        self.fcm = fcm
         self.admin = admin
         let trimmedMetricsToken = metricsBearerToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.metricsBearerToken = (trimmedMetricsToken?.isEmpty == false) ? trimmedMetricsToken : nil
@@ -155,6 +248,7 @@ public struct RelayConfig: Sendable {
 
         return RelayConfig(
             apns: try loadAPNSConfig(env: env),
+            fcm: try loadFCMConfig(env: env),
             admin: adminConfig,
             metricsBearerToken: env("METRICS_BEARER_TOKEN"),
             sharedSecret: env("RELAY_SHARED_SECRET")?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -162,6 +256,43 @@ public struct RelayConfig: Sendable {
             rateLimitIPPerMinute: env("RATE_LIMIT_IP_PER_MINUTE").flatMap(Int.init) ?? 600,
             rateLimitTokenPerMinute: env("RATE_LIMIT_TOKEN_PER_MINUTE").flatMap(Int.init) ?? 120,
             maxBatchSize: env("RELAY_MAX_BATCH_SIZE").flatMap(Int.init) ?? 100
+        )
+    }
+
+    private static func loadFCMConfig(env: (String) -> String?) throws -> FCMConfig? {
+        let jsonInline = env("FCM_SERVICE_ACCOUNT_JSON")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let jsonBase64 = env("FCM_SERVICE_ACCOUNT_BASE64")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let jsonPath = env("FCM_SERVICE_ACCOUNT_PATH")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowedTargets = parseCSV(env("FCM_ALLOWED_TARGETS"))
+
+        let anyProvided = [jsonInline, jsonBase64, jsonPath].contains { !($0 ?? "").isEmpty } || !allowedTargets.isEmpty
+        guard anyProvided else { return nil }
+
+        let jsonData: Data
+        if let jsonInline, !jsonInline.isEmpty {
+            jsonData = Data(jsonInline.utf8)
+        } else if let jsonBase64, !jsonBase64.isEmpty {
+            guard let decoded = Data(base64Encoded: jsonBase64) else {
+                throw RelayConfigError.invalidConfiguration("FCM_SERVICE_ACCOUNT_BASE64 is not valid base64.")
+            }
+            jsonData = decoded
+        } else if let jsonPath, !jsonPath.isEmpty {
+            do {
+                jsonData = try Data(contentsOf: URL(fileURLWithPath: jsonPath))
+            } catch {
+                throw RelayConfigError.invalidConfiguration("Could not read FCM_SERVICE_ACCOUNT_PATH '\(jsonPath)': \(error)")
+            }
+        } else {
+            throw RelayConfigError.invalidConfiguration(
+                "FCM is partially configured: provide FCM_SERVICE_ACCOUNT_PATH, FCM_SERVICE_ACCOUNT_JSON, or FCM_SERVICE_ACCOUNT_BASE64."
+            )
+        }
+
+        let endpointBase = env("FCM_ENDPOINT_BASE") ?? FCMConfig.defaultEndpointBase
+        return try FCMConfig(
+            serviceAccountJSON: jsonData,
+            allowedTargets: allowedTargets,
+            endpointBase: endpointBase
         )
     }
 

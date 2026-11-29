@@ -27,6 +27,7 @@ let package = Package(
                 .product(name: "APNS", package: "APNSwift"),
                 .product(name: "APNSCore", package: "APNSwift"),
                 .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "_CryptoExtras", package: "swift-crypto"),
             ],
             path: "Sources/PushRelay",
             swiftSettings: swiftSettings
@@ -36,6 +37,7 @@ let package = Package(
             dependencies: [
                 .target(name: "PushRelay"),
                 .product(name: "APNSCore", package: "APNSwift"),
+                .product(name: "_CryptoExtras", package: "swift-crypto"),
                 .product(name: "VaporTesting", package: "vapor"),
             ],
             path: "Tests/PushRelayTests",
